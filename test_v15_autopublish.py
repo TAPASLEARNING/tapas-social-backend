@@ -212,7 +212,7 @@ class V15WorkerTests(_EnvGuard):
         os.environ["AUTO_PUBLISH_DRY_RUN"] = "true"
         calls = []
 
-        async def recording_stub(provider, text):
+        async def recording_stub(provider, text, payload=None):
             calls.append(provider)
             return {"post_id": "should-never-happen", "url": None}
 
@@ -233,7 +233,7 @@ class V15WorkerTests(_EnvGuard):
 
     def test_x_write_blocked_without_scope_or_cost(self):
         calls=[]
-        async def stub(provider,text):
+        async def stub(provider, text, payload=None):
             calls.append(provider)
             return {"post_id":"never"}
         real=server._publish_via_provider
@@ -248,7 +248,7 @@ class V15WorkerTests(_EnvGuard):
     def test_real_route_success_records_post_id(self):
         os.environ.pop("AUTO_PUBLISH_DRY_RUN", None)
 
-        async def ok_stub(provider, text):
+        async def ok_stub(provider, text, payload=None):
             return {"post_id": "urn:li:share:123", "url": "https://www.linkedin.com/feed/update/urn:li:share:123/"}
 
         real = server._publish_via_provider

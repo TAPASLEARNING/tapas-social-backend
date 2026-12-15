@@ -258,6 +258,13 @@
             }
           }else if(x.status==="pending_approval"&&x.action_type==="distribution_review"){
             const note=document.createElement("p");note.textContent="Media or manual editor required. For supported API channels, prepare exact text/media via /api/growth/drafts/"+x.id+"/prepare; this creates a separate pending approval.";card.appendChild(note);
+            if(x.platform!=="substack"&&x.platform!=="x"){
+              const body=document.createElement("textarea");body.rows=4;body.style.width="100%";body.value=x.payload.text||"";card.appendChild(body);
+              const media=document.createElement("textarea");media.rows=3;media.style.width="100%";media.value=x.platform==="youtube"?JSON.stringify({video_path:"",title:"",description:"",privacy:"private"},null,2):x.platform==="instagram"?JSON.stringify({image_url:""},null,2):"{}";card.appendChild(media);
+              const prepare=document.createElement("button");prepare.className="btn ghost";prepare.textContent="Prepare exact publication (not approve)";
+              prepare.onclick=()=>{try{const data=JSON.parse(media.value);apiCall("/growth/drafts/"+x.id+"/prepare",{method:"POST",body:JSON.stringify({text:body.value,media:data})}).then(()=>{toast("Pending publication created; review it separately.");render("growthapprovals");}).catch(err=>toast(err.message));}catch(err){toast("Invalid media JSON.");}};
+              card.appendChild(prepare);
+            }
           }
           q.appendChild(card);
         });

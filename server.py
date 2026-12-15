@@ -704,6 +704,8 @@ async def scan_soundcloud(keyword: str) -> list[dict]:
 
 
 async def scan_x(keyword: str) -> list[dict]:
+    if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED","").strip().lower()!="true":
+        raise HTTPException(403,"X discovery disabled until zero marginal API cost is confirmed.")
     token,_=await access_token("x")
     data=await http_json("GET","https://api.x.com/2/tweets/search/recent",headers={"Authorization":f"Bearer {token}"},params={"query":keyword+" -is:retweet","max_results":25,"tweet.fields":"created_at,public_metrics,author_id"})
     out=[]
@@ -1144,6 +1146,8 @@ async def sync_facebook(token: str) -> dict:
 
 
 async def sync_x(token: str) -> dict:
+    if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED","").strip().lower()!="true":
+        raise HTTPException(403,"X analytics disabled until zero marginal API cost is confirmed.")
     profile=await http_json("GET","https://api.x.com/2/users/me",headers={"Authorization":f"Bearer {token}"},params={"user.fields":"public_metrics,created_at,description"})
     user=profile.get("data") or {}
     timeline=await http_json("GET",f"https://api.x.com/2/users/{user.get('id')}/tweets",headers={"Authorization":f"Bearer {token}"},params={"max_results":10,"tweet.fields":"created_at,public_metrics"})
@@ -2271,6 +2275,8 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
             raise HTTPException(404, "Approval item not found.")
         if row["status"] != "pending_approval":
             raise HTTPException(409, f"Approval item is already {row['status']}.")
+        if row["expires_at"] and row["expires_at"] < iso():
+            raise HTTPException(410,"Approval expired before decision.")
         if decision == "approve" and row["action_type"] == "publish_post":
             provider = row["platform"].strip().lower()
             if provider in growth_safety.SCOPES:
@@ -2278,6 +2284,7 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
                     body = json.loads(row["payload_json"])
                     if not isinstance(body,dict): raise ValueError("payload")
                     body.pop("execution",None)
+                    body.pop("retry_check",None)
                     body.pop("approval_seal",None)
                     text = publish_engine.extract_publish_text(body,provider)
                     connection = conn.execute("SELECT provider,status,account_id,scopes FROM connections WHERE provider=?", (provider,)).fetchone()
@@ -2376,13 +2383,15 @@ def _autopublish_readiness() -> dict:
     )
 
 
-async def _publish_linkedin(text: str) -> dict:
+async def _publish_linkedin(text: str, expected_account: str | None = None) -> dict:
     token, _conn = await access_token("linkedin")
+    if not expected_account or str(_conn.get("account_id") or "")!=expected_account or "w_member_social" not in publish_engine._scopes_of(_conn):
+        raise HTTPException(409,"Approved LinkedIn account or write scope changed.")
     headers = {"Authorization": f"Bearer {token}", "Linkedin-Version": LINKEDIN_VERSION,
                "X-Restli-Protocol-Version": "2.0.0", "Content-Type": "application/json"}
     profile = await http_json("GET", "https://api.linkedin.com/v2/userinfo", headers=headers)
     member = profile.get("sub")
-    if not member or str(member) != str(_conn.get("account_id") or ""):
+    if not member or str(member) != expected_account:
         raise HTTPException(409, "LinkedIn identity not verified.")
     body = {"author": f"urn:li:person:{member}", "commentary": text, "visibility": "PUBLIC",
             "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [],
@@ -2400,8 +2409,14 @@ async def _publish_linkedin(text: str) -> dict:
             "url": f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else None}
 
 
-async def _publish_x(text: str) -> dict:
+async def _publish_x(text: str, expected_account: str | None = None) -> dict:
+    if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED","").strip().lower()!="true":
+        raise HTTPException(403,"X API cost not verified.")
     token, conn = await access_token("x")
+    if not expected_account or str(conn.get("account_id") or "")!=expected_account or "tweet.write" not in publish_engine._scopes_of(conn):
+        raise HTTPException(409,"Approved X account or scope changed.")
+    actual=(await http_json("GET","https://api.x.com/2/users/me",headers={"Authorization":"Bearer "+token})).get("data") or {}
+    if str(actual.get("id") or "")!=expected_account: raise HTTPException(409,"X identity not verified.")
     data = await http_json("POST", "https://api.x.com/2/tweets",
                            headers={"Authorization": f"Bearer {token}"}, json_body={"text": text})
     d = data.get("data") or {}
@@ -2447,17 +2462,36 @@ async def _publish_bluesky(text: str) -> dict:
 
 async def _publish_via_provider(provider: str, text: str, payload: dict | None = None) -> dict:
     """Approved publishing seam. Extra payload used for owned media accounts."""
+    expected=(payload or {}).get("approval_seal",{}).get("account_id")
+    if provider in growth_safety.SCOPES and not expected:
+        raise HTTPException(409,"Approval seal missing.")
     if provider in {"youtube", "instagram", "threads", "facebook"}:
         from services.owned_channel_publisher import publish_owned
         token, connection = await access_token(provider)
         async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
+            if provider in {"youtube","instagram"}:
+                if str(connection.get("account_id") or "")!=expected or growth_safety.SCOPES[provider] not in publish_engine._scopes_of(connection):
+                    raise HTTPException(409,"Approved media account or scope changed.")
+                headers={"Authorization":"Bearer "+token}
+                if provider=="youtube":
+                    response=await client.get("https://www.googleapis.com/youtube/v3/channels",headers=headers,params={"part":"id","mine":"true"})
+                    response.raise_for_status()
+                    ids=[str(i.get("id") or "") for i in response.json().get("items") or []]
+                    if ids!=[expected]: raise HTTPException(409,"YouTube identity not verified.")
+                else:
+                    response=await client.get(f"https://graph.instagram.com/{GRAPH_API_VERSION}/me",headers=headers,params={"fields":"user_id"})
+                    response.raise_for_status()
+                    actual=response.json()
+                    if str(actual.get("user_id") or actual.get("id") or "")!=expected: raise HTTPException(409,"Instagram identity not verified.")
+                if not growth_safety.verify(provider,payload,text,connection,os.environ):
+                    raise HTTPException(409,"Approved media changed.")
             return await publish_owned(client, provider, token, str(connection.get("account_id") or ""), text, payload or {})
     if provider == "linkedin":
-        return await _publish_linkedin(text)
+        return await _publish_linkedin(text,expected)
     if provider == "x":
         if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED", "").lower() != "true":
             raise HTTPException(403, "X write disabled: zero marginal cost not confirmed.")
-        return await _publish_x(text)
+        return await _publish_x(text,expected)
     if provider == "bluesky":
         return await _publish_bluesky(text)
     raise HTTPException(422, f"No live publishing route for provider '{provider}'.")
@@ -2549,7 +2583,7 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
     text = classified["text"]
     if provider in growth_safety.SCOPES:
         try:
-            if not growth_safety.verify(provider,payload,text,get_connection(provider) or {},os.environ):
+            if not row.get("approved_by") or not row.get("approved_at") or not growth_safety.verify(provider,payload,text,get_connection(provider) or {},os.environ):
                 raise ValueError("approval mismatch")
         except (ValueError,TypeError,KeyError,OSError):
             _record_execution(approval_id,"blocked_payload",{"provider":provider,"status":"blocked_payload","reason":"approval_binding_or_payload_invalid","dry_run":dry_run},"autopublish.blocked","blocked_payload",{"provider":provider})
@@ -2569,6 +2603,8 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
                     # before creating a duplicate.
                     owned_payload["retry_check"] = True
                 result = await _publish_via_provider(provider, text, owned_payload)
+            elif provider in growth_safety.SCOPES:
+                result = await _publish_via_provider(provider,text,payload)
             else:
                 result = await _publish_via_provider(provider, text)
     except HTTPException as exc:
