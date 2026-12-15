@@ -205,8 +205,12 @@
     h+='<section class="card" style="margin-top:14px"><div class="card-head"><div><h2>Production readiness gaps</h2><p>Required before real platform operations</p></div></div><div class="card-body">'+activityItem("Add private workspace authentication and a protected backend.","")+activityItem("Implement official OAuth / approved provider connections.","")+activityItem("Connect genuine analytics and metric provenance.","")+activityItem("Add a Gemini model adapter for AI drafting.","")+activityItem("Add authorized discovery and a durable scheduling queue.","")+activityItem("Add audit events, retries, approvals and end-to-end tests.","")+'</div></section>';
     return h;
   }
-  const renderers={dashboard:dashboard,golden:golden,comments:comments,community:community,discovery:discovery,drip:drip,analytics:analytics,connections:connections,settings:settings};
-  const titles={dashboard:"Command centre",golden:"Golden Hour",comments:"Smart Comments",community:"Community Intelligence",discovery:"Auto-Discovery",drip:"Drip Growth",analytics:"Growth Analytics",connections:"Platform connections",settings:"Workspace settings"};
+  function growthapprovals(){
+    return pageHead("TAPAS v1.8.0","Growth approvals","Owned-channel drafts and verified publication diagnostics. Nothing publishes without an individual approval.",'<button class="btn ghost" data-action="growth-refresh">Refresh</button>')+
+      '<section class="card"><div class="card-body"><h2>Distribution queue</h2><div id="growthQueue">Refresh to load the private backend.</div><h2>Provider diagnostics</h2><pre id="growthDiag" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div></section>';
+  }
+  const renderers={growthapprovals:growthapprovals,dashboard:dashboard,golden:golden,comments:comments,community:community,discovery:discovery,drip:drip,analytics:analytics,connections:connections,settings:settings};
+  const titles={growthapprovals:"Growth approvals",dashboard:"Command centre",golden:"Golden Hour",comments:"Smart Comments",community:"Community Intelligence",discovery:"Auto-Discovery",drip:"Drip Growth",analytics:"Growth Analytics",connections:"Platform connections",settings:"Workspace settings"};
   function render(view){
     state.activeView=view||"dashboard";save();
     $$(".nav-item").forEach(b=>b.classList.toggle("active",b.dataset.view===state.activeView));
@@ -235,6 +239,32 @@
     const go=e.target.closest("[data-go]");if(go){render(go.dataset.go);return;}
     const b=e.target.closest("[data-action]");if(!b)return;
     const action=b.dataset.action,id=b.dataset.id;
+    if(action==="growth-refresh"){
+      const q=$("#growthQueue"), diag=$("#growthDiag");
+      Promise.all([apiCall("/approvals/queue"),apiCall("/autopublish/status")]).then(([a,d])=>{
+        diag.textContent=JSON.stringify(d.provider_diagnostics||{},null,2);
+        q.textContent="";
+        const rows=(a.approvals||[]).filter(x=>x.payload&&x.payload.growth);
+        rows.forEach(x=>{
+          const card=document.createElement("article");card.style.marginBottom="16px";
+          const title=document.createElement("b");title.textContent=x.platform+" | "+x.status+" | #"+x.id;card.appendChild(title);
+          const pre=document.createElement("pre");pre.style.whiteSpace="pre-wrap";pre.style.overflowWrap="anywhere";pre.textContent=JSON.stringify(x.payload,null,2);card.appendChild(pre);
+          if(x.status==="pending_approval"&&x.action_type==="publish_post"){
+            for(const decision of ["approve","reject"]){
+              const btn=document.createElement("button");btn.className="btn ghost";btn.textContent=decision;
+              btn.onclick=()=>{if(!window.confirm(decision+" this exact publication #"+x.id+"?"))return;
+                apiCall("/approvals/"+x.id+"/action",{method:"POST",body:JSON.stringify({decision,actor:"workspace-owner"})}).then(()=>{toast("Decision saved");render("growthapprovals");}).catch(err=>toast(err.message));};
+              card.appendChild(btn);
+            }
+          }else if(x.status==="pending_approval"&&x.action_type==="distribution_review"){
+            const note=document.createElement("p");note.textContent="Media or manual editor required. For supported API channels, prepare exact text/media via /api/growth/drafts/"+x.id+"/prepare; this creates a separate pending approval.";card.appendChild(note);
+          }
+          q.appendChild(card);
+        });
+        if(!rows.length)q.textContent="No growth drafts returned. Check account configuration and scheduler.";
+      }).catch(err=>{q.textContent=err.message;});
+      return;
+    }
     if(action==="export"){exportData();return;}
     if(action==="export-csv"){exportCsv();return;}
     if(action==="stop-monitor"){state.monitor=null;log("Golden Hour timer stopped","Local demo session");save();render("golden");toast("Local timer stopped.");return;}

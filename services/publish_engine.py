@@ -57,9 +57,6 @@ YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 # recorded on the item and in the audit log. YouTube is scope-blocked,
 # not connection-blocked — the distinction matters and is kept.
 STATIC_BLOCKED_REASONS = {
-    "youtube": ("missing_scope: the connected Google account does not hold "
-                "https://www.googleapis.com/auth/youtube.upload; uploads are "
-                "never attempted by this backend."),
     "mastodon": ("not_connected_on_this_backend: Mastodon completes only via "
                  "the parked PC bridge (VM-side app registration hangs); no "
                  "Mastodon connection exists on this backend."),
@@ -167,7 +164,8 @@ def _scopes_of(connection: dict | None) -> list[str]:
 
 def provider_readiness(connections: Mapping[str, dict | None],
                        *, bluesky_handle: bool = False,
-                       bluesky_app_password: bool = False) -> dict[str, dict[str, Any]]:
+                       bluesky_app_password: bool = False,
+                       x_zero_cost_confirmed: bool = False) -> dict[str, dict[str, Any]]:
     """Per-provider execution readiness, honestly scoped.
 
     connections maps provider -> its connections-table row (or None).
@@ -201,30 +199,33 @@ def provider_readiness(connections: Mapping[str, dict | None],
                           "detail": "Create an app password in Bluesky settings and add it to the backend .env."}
 
     x = connections.get("x")
-    if x and x.get("status") == "connected":
-        gaps = []
-        if "tweet.write" not in _scopes_of(x):
-            gaps.append("granted scopes lack tweet.write")
-        gaps.append("the account carries $0 API credits (posts return HTTP 402)")
-        out["x"] = {"status": "ready_with_warning",
-                    "reason": None,
-                    "detail": "Worker will attempt posts; failure is expected until fixed: "
-                              + "; ".join(gaps) + "."}
+    if not x or x.get("status") != "connected":
+        out["x"] = {"status": "blocked", "reason": "not_connected", "detail": "Connect X first."}
+    elif "tweet.write" not in _scopes_of(x):
+        out["x"] = {"status": "blocked", "reason": "missing_scope: tweet.write", "detail": "Reconnect with granted tweet.write."}
+    elif not x_zero_cost_confirmed:
+        out["x"] = {"status": "blocked", "reason": "cost_not_verified", "detail": "Use manual publishing unless zero marginal API cost is confirmed."}
     else:
-        out["x"] = {"status": "blocked",
-                    "reason": "not_connected: no X connection on this backend.",
-                    "detail": "Connect X first."}
+        out["x"] = {"status": "ready", "reason": None, "detail": "Conditional on operator-confirmed existing zero-cost entitlement."}
 
     for provider, reason in STATIC_BLOCKED_REASONS.items():
         out[provider] = {"status": "blocked", "reason": reason, "detail": reason}
 
     youtube = connections.get("youtube")
-    if youtube and youtube.get("status") == "connected" and YOUTUBE_UPLOAD_SCOPE in _scopes_of(youtube):
+    if not youtube or youtube.get("status") != "connected":
+        out["youtube"] = {"status":"blocked","reason":"not_connected","detail":"Connect YouTube; upload additionally requires " + YOUTUBE_UPLOAD_SCOPE}
+    elif YOUTUBE_UPLOAD_SCOPE not in _scopes_of(youtube):
+        out["youtube"] = {"status":"blocked","reason":"missing_scope: " + YOUTUBE_UPLOAD_SCOPE,"missing_scopes":[YOUTUBE_UPLOAD_SCOPE],"detail":"Re-consent to Google with upload permission."}
+    else:
         out["youtube"] = {"status": "ready", "reason": None,
                           "detail": "Authorized uploads via youtube.upload; requires approved local video."}
 
     instagram = connections.get("instagram")
-    if instagram and instagram.get("status") == "connected" and "instagram_business_content_publish" in _scopes_of(instagram):
+    if not instagram or instagram.get("status") != "connected":
+        out["instagram"] = {"status":"blocked","reason":"not_connected","detail":"Connect Instagram Professional."}
+    elif "instagram_business_content_publish" not in _scopes_of(instagram):
+        out["instagram"] = {"status":"blocked","reason":"missing_scope: instagram_business_content_publish","detail":"Re-consent to the granted publishing scope."}
+    else:
         out["instagram"] = {"status": "ready", "reason": None,
                             "detail": "Instagram Professional image publishing via approved API."}
 

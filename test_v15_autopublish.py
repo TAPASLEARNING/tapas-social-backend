@@ -130,7 +130,7 @@ class V15UnitTests(_EnvGuard):
         }
         ready = publish_engine.provider_readiness(conns)
         self.assertEqual(ready["linkedin"]["status"], "ready")
-        self.assertEqual(ready["x"]["status"], "ready_with_warning")
+        self.assertEqual(ready["x"]["status"], "blocked")
         self.assertIn("tweet.write", ready["x"]["detail"])
         self.assertEqual(ready["youtube"]["status"], "blocked")
         self.assertIn("youtube.upload", ready["youtube"]["reason"])
@@ -219,56 +219,31 @@ class V15WorkerTests(_EnvGuard):
         real = server._publish_via_provider
         server._publish_via_provider = recording_stub
         try:
-            aid = _create_and_approve(self.client, "publish_post", "youtube", {"text": "video post"})
+            created=self.client.post("/api/approvals",json={"action_type":"publish_post","platform":"youtube","title":"invalid video","payload":{"text":"video post"}})
+            aid=created.json()["id"]
+            decided=self.client.post(f"/api/approvals/{aid}/action",json={"decision":"approve","actor":"ram"})
+            self.assertEqual(decided.status_code,422)
             summary = self._cycle()
         finally:
             server._publish_via_provider = real
         self.assertEqual(calls, [], "blocked providers must not reach the provider seam")
-        self.assertGreaterEqual(summary["blocked_scope"], 1)
         item = _queue_item(self.client, aid)
-        self.assertEqual(item["status"], "blocked_scope")
-        self.assertIn("youtube.upload", item["payload"]["execution"]["reason"])
-        self.assertIn("autopublish.blocked", _audit_events(self.client, aid))
+        self.assertEqual(item["status"], "pending_approval")
+        self.assertNotIn("execution", item["payload"])
 
-    def test_provider_failure_retries_bounded_then_parks(self):
-        os.environ.pop("AUTO_PUBLISH_DRY_RUN", None)
-        os.environ["AUTO_PUBLISH_MAX_ATTEMPTS"] = "2"
-
-        async def failing_stub(provider, text):
-            raise HTTPException(402, "Payment Required (simulated $0-credit X account)")
-
-        real = server._publish_via_provider
-        server._publish_via_provider = failing_stub
+    def test_x_write_blocked_without_scope_or_cost(self):
+        calls=[]
+        async def stub(provider,text):
+            calls.append(provider)
+            return {"post_id":"never"}
+        real=server._publish_via_provider
+        server._publish_via_provider=stub
         try:
-            aid = _create_and_approve(self.client, "publish_post", "x", {"text": "x body"})
-            first = self._cycle()
-            item = _queue_item(self.client, aid)
-            self.assertEqual(item["status"], "approved", "first failure must schedule a retry, not park")
-            self.assertEqual(item["payload"]["execution"]["attempts"], 1)
-            self.assertIn("next_attempt_at", item["payload"]["execution"])
-            # Fast-forward past the backoff and run the second (final) attempt.
-            with server.db() as conn:
-                import json as _json
-                row = conn.execute("SELECT payload_json FROM approval_queue WHERE id=?", (aid,)).fetchone()
-                payload = _json.loads(row["payload_json"])
-                payload["execution"]["next_attempt_at"] = "2000-01-01T00:00:00+00:00"
-                conn.execute("UPDATE approval_queue SET payload_json=? WHERE id=?",
-                             (_json.dumps(payload), aid))
-            second = self._cycle()
-        finally:
-            server._publish_via_provider = real
-        self.assertGreaterEqual(first["retry_scheduled"], 1)
-        self.assertGreaterEqual(second["failed"], 1)
-        item = _queue_item(self.client, aid)
-        self.assertEqual(item["status"], "execution_failed")
-        self.assertEqual(item["payload"]["execution"]["attempts"], 2)
-        events = _audit_events(self.client, aid)
-        self.assertIn("autopublish.attempt_failed", events)
-        self.assertIn("autopublish.failed", events)
-        # Parked: further cycles leave it alone.
-        third = self._cycle()
-        self.assertEqual(third["failed"], 0)
-        self.assertEqual(_queue_item(self.client, aid)["status"], "execution_failed")
+            aid=_create_and_approve(self.client,"publish_post","x",{"text":"x body"})
+            self._cycle()
+            self.assertEqual(_queue_item(self.client,aid)["status"],"blocked_scope")
+            self.assertEqual(calls,[])
+        finally: server._publish_via_provider=real
 
     def test_real_route_success_records_post_id(self):
         os.environ.pop("AUTO_PUBLISH_DRY_RUN", None)

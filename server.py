@@ -69,6 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
+from services import approved_growth, growth_safety
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
 
@@ -439,7 +440,8 @@ def store_connection(provider: str, token: dict, identity: dict, instance: str |
         raise HTTPException(502,"Provider did not return an access token.")
     expires=int(time.time())+int(token.get("expires_in",3600))
     refresh=token.get("refresh_token")
-    scopes=token.get("scope") or token.get("scopes") or (" ".join(OAUTH_PROVIDERS["linkedin"]["scopes"] + os.getenv("LINKEDIN_EXTRA_SCOPES","").split()) if provider=="linkedin" else "")
+    scopes=token.get("scope") or token.get("scopes") or ""
+    if isinstance(scopes, list): scopes=" ".join(str(v) for v in scopes)
     with db() as conn:
         conn.execute("""
           INSERT INTO connections(provider,status,account_id,display_name,instance,access_token_enc,refresh_token_enc,token_type,scopes,expires_at,metadata_json,connected_at,last_error)
@@ -1108,7 +1110,7 @@ async def sync_youtube(token: str) -> dict:
     stats=item.get("statistics") or {}
     end=utc_now().date(); start=end-timedelta(days=28)
     report=await http_json("GET","https://youtubeanalytics.googleapis.com/v2/reports",headers=headers,params={"ids":"channel==MINE","startDate":start.isoformat(),"endDate":end.isoformat(),"metrics":"views,estimatedMinutesWatched,subscribersGained,subscribersLost"})
-    first=(report.get("rows") or [[0,0,0,0]])[0]
+    first=(report.get("rows") or [[None,None,None,None]])[0]
     return {"channel_id":item.get("id"),"channel_title":(item.get("snippet") or {}).get("title"),"subscriber_count":int(stats.get("subscriberCount",0)),"video_count":int(stats.get("videoCount",0)),"view_count":int(stats.get("viewCount",0)),"last_28_days":{"views":first[0],"estimated_minutes_watched":first[1],"subscribers_gained":first[2],"subscribers_lost":first[3]},"provenance":"YouTube Data API + YouTube Analytics API","period_start":start.isoformat(),"period_end":end.isoformat()}
 
 
@@ -1733,6 +1735,18 @@ async def _register_many(pubs: list[dict]) -> dict:
     return {"found": len(pubs), "new": len(new_items), "new_items": new_items}
 
 
+def _queue_growth(pub: dict) -> list[int]:
+    if not approved_growth.source_ok(pub,os.environ,utc_now()):
+        return []
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ids=approved_growth.enqueue(conn,pub,os.environ,utc_now(),_approval_expires_at())
+        if ids:
+            write_audit_log(conn,timestamp=iso(),event_type="growth.drafts_created",actor="growth-drafts",
+                target_entity=f"publication:{pub['platform']}:{pub['external_id']}",outcome="pending_approval",details={"approval_ids":ids})
+        return ids
+
+
 async def detect_substack_publications(collect_only: bool = False):
     feed_url = os.getenv("SUBSTACK_RSS_URL", "").strip() or SUBSTACK_FEED_DEFAULT
     # One retry on a transient fetch failure (a cold egress-proxy path timed
@@ -1740,8 +1754,18 @@ async def detect_substack_publications(collect_only: bool = False):
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            text = await fetch_feed_text(feed_url, timeout=60.0)
+            host=approved_growth.owner(os.environ,"substack")
+            bound=approved_growth.enabled(os.environ) and host and feed_url=="https://"+host+"/feed" and not collect_only
+            if bound:
+                async with httpx.AsyncClient(timeout=60,follow_redirects=False) as client:
+                    response=await client.get(feed_url)
+                    response.raise_for_status()
+                    text=response.text
+            else:
+                text=await fetch_feed_text(feed_url, timeout=60.0)
             pubs = parse_rss_feed(text)
+            if bound:
+                for pub in pubs: _queue_growth({**pub,"verified_owner":host})
             return pubs if collect_only else await _register_many(pubs)
         except Exception as exc:
             last_exc = exc
@@ -1774,6 +1798,17 @@ async def detect_youtube_publications(collect_only: bool = False):
             "published_at": snip.get("publishedAt"),
             "content_hash": None,
         })
+    if approved_growth.enabled(os.environ) and not collect_only:
+        owner=approved_growth.owner(os.environ,"youtube")
+        if owner and str(items[0].get("id"))==owner and pubs:
+            details=await http_json("GET","https://www.googleapis.com/youtube/v3/videos",headers=headers,
+                params={"part":"snippet,status","id":",".join(p["external_id"] for p in pubs)})
+            for item in details.get("items") or []:
+                snippet=item.get("snippet") or {}; state=item.get("status") or {}
+                if snippet.get("channelId")==owner and state.get("privacyStatus")=="public" and state.get("uploadStatus")=="processed":
+                    pid=str(item.get("id") or "")
+                    _queue_growth({"platform":"youtube","external_id":pid,"verified_owner":owner,"url":"https://www.youtube.com/watch?v="+pid,
+                        "title":snippet.get("title"),"text":snippet.get("description"),"published_at":snippet.get("publishedAt")})
     return pubs if collect_only else await _register_many(pubs)
 
 
@@ -1811,7 +1846,56 @@ async def detect_linkedin_publications() -> dict:
             "title": commentary[:120], "text": commentary,
             "published_at": None, "content_hash": None,
         })
+    if approved_growth.enabled(os.environ) and approved_growth.owner(os.environ,"linkedin")==str(member):
+        for item in data.get("elements") or []:
+            if item.get("author")!="urn:li:person:"+str(member) or item.get("visibility")!="PUBLIC" or item.get("lifecycleState")!="PUBLISHED" or item.get("adContext"):
+                continue
+            timestamp=item.get("publishedAt")
+            try:
+                if type(timestamp) is not int: continue
+                published=datetime.fromtimestamp(timestamp/1000,timezone.utc).isoformat()
+            except (ValueError,OverflowError,OSError): continue
+            pid=str(item.get("id") or item.get("urn") or "")
+            text=str(item.get("commentary") or "")
+            _queue_growth({"platform":"linkedin","external_id":pid,"verified_owner":str(member),"url":"https://www.linkedin.com/feed/update/"+pid+"/","title":text.splitlines()[0] if text else "","text":text,"published_at":published})
     return await _register_many(pubs)
+
+
+async def detect_growth_instagram():
+    owner=approved_growth.owner(os.environ,"instagram")
+    if not approved_growth.enabled(os.environ) or not owner.isdigit():
+        return {"status":"disabled","new":0}
+    token,c=await access_token("instagram")
+    headers={"Authorization":"Bearer "+token}
+    if str(c.get("account_id") or "")!=owner: return {"status":"identity_mismatch","new":0}
+    base=f"https://graph.instagram.com/{GRAPH_API_VERSION}"
+    profile=await http_json("GET",base+"/me",headers=headers,params={"fields":"user_id,account_type"})
+    if str(profile.get("user_id") or profile.get("id") or "")!=owner or profile.get("account_type") not in {"BUSINESS","MEDIA_CREATOR","CREATOR"}:
+        return {"status":"identity_or_account_type_unverified","new":0}
+    data=await http_json("GET",base+"/"+owner+"/media",headers=headers,params={"fields":"id,caption,permalink,timestamp","limit":25})
+    ids=[]
+    for item in data.get("data") or []:
+        text=str(item.get("caption") or "")
+        ids+=_queue_growth({"platform":"instagram","external_id":str(item.get("id") or ""),"verified_owner":owner,"url":item.get("permalink"),"title":text.splitlines()[0] if text else "","text":text,"published_at":item.get("timestamp")})
+    return {"status":"owner_verified_drafts_only","new":0,"drafts":len(ids)}
+
+
+async def detect_growth_x():
+    owner=approved_growth.owner(os.environ,"x")
+    if not approved_growth.enabled(os.environ) or not owner.isdigit() or os.getenv("TAPAS_X_ZERO_COST_CONFIRMED","").lower()!="true":
+        return {"status":"disabled_or_cost_unverified","new":0}
+    token,c=await access_token("x")
+    if str(c.get("account_id") or "")!=owner: return {"status":"identity_mismatch","new":0}
+    headers={"Authorization":"Bearer "+token}
+    profile=(await http_json("GET","https://api.x.com/2/users/me",headers=headers,params={"user.fields":"protected"})).get("data") or {}
+    if str(profile.get("id") or "")!=owner or profile.get("protected") is not False: return {"status":"public_identity_unverified","new":0}
+    data=await http_json("GET","https://api.x.com/2/users/"+owner+"/tweets",headers=headers,params={"max_results":10,"tweet.fields":"created_at,author_id","exclude":"retweets,replies"})
+    ids=[]
+    for item in data.get("data") or []:
+        if str(item.get("author_id") or "")!=owner: continue
+        text=str(item.get("text") or ""); pid=str(item.get("id") or "")
+        ids+=_queue_growth({"platform":"x","external_id":pid,"verified_owner":owner,"url":"https://x.com/i/web/status/"+pid,"title":text.splitlines()[0] if text else "","text":text,"published_at":item.get("created_at")})
+    return {"status":"owner_verified_drafts_only","new":0,"drafts":len(ids)}
 
 
 async def detect_apple_podcasts(collect_only: bool = False):
@@ -1837,12 +1921,14 @@ async def run_publication_detection() -> dict:
     for name, fn in (("substack", detect_substack_publications),
                      ("youtube", detect_youtube_publications),
                      ("linkedin", detect_linkedin_publications),
-                     ("apple_podcasts", detect_apple_podcasts)):
+                     ("apple_podcasts", detect_apple_podcasts),
+                     ("instagram", detect_growth_instagram),
+                     ("x", detect_growth_x)):
         try:
             results[name] = await fn()
         except HTTPException as exc:
             results[name] = {"status": "error", "found": 0, "new": 0,
-                             "detail": str(exc.detail)[:300]}
+                             "detail": "HTTP " + str(exc.status_code)}
         except Exception as exc:
             results[name] = {"status": "error", "found": 0, "new": 0,
                              "detail": f"{type(exc).__name__}"}
@@ -2116,6 +2202,41 @@ async def approvals_create(payload: ApprovalCreateRequest):
     return {**row, "audit_log_id": audit["id"]}
 
 
+class GrowthPrepareRequest(BaseModel):
+    text: str = Field(min_length=1,max_length=5000)
+    media: dict = Field(default_factory=dict)
+
+
+@app.post("/api/growth/drafts/{draft_id}/prepare")
+async def growth_prepare(draft_id: int,payload: GrowthPrepareRequest):
+    if not approved_growth.enabled(os.environ): raise HTTPException(403,"Growth drafts disabled.")
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='growth_distribution'").fetchone():
+            raise HTTPException(404,"Distribution draft not found.")
+        link=conn.execute("SELECT * FROM growth_distribution WHERE draft_id=?",(draft_id,)).fetchone()
+        row=conn.execute("SELECT * FROM approval_queue WHERE id=?",(draft_id,)).fetchone()
+        if not link or not row or row["action_type"]!="distribution_review" or row["status"]!="pending_approval" or (row["expires_at"] and row["expires_at"]<iso()) or link["publish_id"] is not None:
+            raise HTTPException(409,"A fresh, unconverted pending review is required.")
+        p=row["platform"]
+        if p not in growth_safety.SCOPES or (p=="x" and os.getenv("TAPAS_X_ZERO_COST_CONFIRMED","").lower()!="true"):
+            raise HTTPException(403,"Use manual editor: no authorized zero-cost write route.")
+        source=json.loads(row["payload_json"])["growth"]
+        source["target_owner"]=approved_growth.owner(os.environ,p)
+        body={"growth":source,"text":payload.text,"media":payload.media,"destination":"member_profile" if p=="linkedin" else "owned_account"}
+        # Verify completeness now; approval later recomputes the seal and binds identity.
+        c=conn.execute("SELECT provider,status,account_id,scopes FROM connections WHERE provider=?",(p,)).fetchone()
+        try: growth_safety.seal(p,body,payload.text,dict(c) if c else {},os.environ)
+        except (ValueError,TypeError,KeyError,OSError): raise HTTPException(422,"Complete media and verify the owned target connection.")
+        cur=conn.execute("""INSERT INTO approval_queue(action_type,platform,title,payload_json,proposed_by,status,risk_level,created_at,expires_at)
+            VALUES('publish_post',?,?,?,'growth-drafts','pending_approval','Medium',?,?)""",(p,"Prepared distribution: "+p,json.dumps(body),iso(),_approval_expires_at()))
+        aid=cur.lastrowid
+        conn.execute("UPDATE growth_distribution SET publish_id=? WHERE draft_id=?",(aid,draft_id))
+        conn.execute("UPDATE approval_queue SET status='prepared' WHERE id=?",(draft_id,))
+        write_audit_log(conn,timestamp=iso(),event_type="growth.prepared",actor="growth-drafts",target_entity=f"approval:{aid}",outcome="pending_approval",details={"draft_id":draft_id})
+    return {"approval_id":aid,"status":"pending_approval"}
+
+
 @app.post("/api/approvals/{approval_id}/action")
 async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
     decision = payload.decision.strip().lower()
@@ -2144,11 +2265,26 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
         raise HTTPException(410, "Approval item has expired. Renew it to return it to pending_approval.")
     # Phase 2: the decision itself.
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM approval_queue WHERE id=?", (approval_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Approval item not found.")
         if row["status"] != "pending_approval":
             raise HTTPException(409, f"Approval item is already {row['status']}.")
+        if decision == "approve" and row["action_type"] == "publish_post":
+            provider = row["platform"].strip().lower()
+            if provider in growth_safety.SCOPES:
+                try:
+                    body = json.loads(row["payload_json"])
+                    if not isinstance(body,dict): raise ValueError("payload")
+                    body.pop("execution",None)
+                    body.pop("approval_seal",None)
+                    text = publish_engine.extract_publish_text(body,provider)
+                    connection = conn.execute("SELECT provider,status,account_id,scopes FROM connections WHERE provider=?", (provider,)).fetchone()
+                    body["approval_seal"] = growth_safety.seal(provider,body,text,dict(connection) if connection else {},os.environ)
+                    conn.execute("UPDATE approval_queue SET payload_json=? WHERE id=?", (json.dumps(body),approval_id))
+                except (ValueError,TypeError,KeyError,OSError):
+                    raise HTTPException(422,"Publication requires a connected destination and valid approved content/media.")
         conn.execute(
             "UPDATE approval_queue SET status=?,approved_by=?,approved_at=?,decision_notes=? WHERE id=?",
             (new_status, payload.actor, iso(), payload.notes, approval_id),
@@ -2234,6 +2370,7 @@ def _autopublish_readiness() -> dict:
             "SELECT provider,status,scopes FROM connections")}
     return publish_engine.provider_readiness(
         conns,
+        x_zero_cost_confirmed=os.getenv("TAPAS_X_ZERO_COST_CONFIRMED", "").strip().lower() == "true",
         bluesky_handle=bool(os.getenv("BLUESKY_HANDLE", "").strip()),
         bluesky_app_password=bool(os.getenv("BLUESKY_APP_PASSWORD", "").strip()),
     )
@@ -2245,19 +2382,19 @@ async def _publish_linkedin(text: str) -> dict:
                "X-Restli-Protocol-Version": "2.0.0", "Content-Type": "application/json"}
     profile = await http_json("GET", "https://api.linkedin.com/v2/userinfo", headers=headers)
     member = profile.get("sub")
-    if not member:
-        raise HTTPException(502, "LinkedIn userinfo returned no member id.")
+    if not member or str(member) != str(_conn.get("account_id") or ""):
+        raise HTTPException(409, "LinkedIn identity not verified.")
     body = {"author": f"urn:li:person:{member}", "commentary": text, "visibility": "PUBLIC",
             "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [],
                              "thirdPartyDistributionChannels": []},
             "lifecycleState": "PUBLISHED", "isReshareDisabledByAuthor": False}
     # http_json discards response headers; the post URN arrives in the
     # x-restli-id header, so this call uses httpx directly.
-    async with httpx.AsyncClient(timeout=35, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=35, follow_redirects=False) as client:
         resp = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
     if resp.status_code >= 400:
         raise HTTPException(resp.status_code,
-                            f"LinkedIn posts create refused (HTTP {resp.status_code}): {resp.text[:300]}")
+                            f"LinkedIn posts create refused (HTTP {resp.status_code})")
     post_urn = resp.headers.get("x-restli-id") or ""
     return {"post_id": post_urn or None,
             "url": f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else None}
@@ -2318,6 +2455,8 @@ async def _publish_via_provider(provider: str, text: str, payload: dict | None =
     if provider == "linkedin":
         return await _publish_linkedin(text)
     if provider == "x":
+        if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED", "").lower() != "true":
+            raise HTTPException(403, "X write disabled: zero marginal cost not confirmed.")
         return await _publish_x(text)
     if provider == "bluesky":
         return await _publish_bluesky(text)
@@ -2408,6 +2547,16 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
         return "skipped"
     attempts = attempts_done + 1
     text = classified["text"]
+    if provider in growth_safety.SCOPES:
+        try:
+            if not growth_safety.verify(provider,payload,text,get_connection(provider) or {},os.environ):
+                raise ValueError("approval mismatch")
+        except (ValueError,TypeError,KeyError,OSError):
+            _record_execution(approval_id,"blocked_payload",{"provider":provider,"status":"blocked_payload","reason":"approval_binding_or_payload_invalid","dry_run":dry_run},"autopublish.blocked","blocked_payload",{"provider":provider})
+            return "blocked_payload"
+        if attempts_done and not dry_run:
+            _record_execution(approval_id,"reconciliation_required",{"provider":provider,"status":"reconciliation_required","reason":"prior_attempt","dry_run":False},"autopublish.reconciliation","reconciliation_required",{"provider":provider})
+            return "reconciliation_required"
     try:
         if dry_run:
             result = {"post_id": f"dry-run-{approval_id}", "url": None, "dry_run": True}
@@ -2423,11 +2572,14 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
             else:
                 result = await _publish_via_provider(provider, text)
     except HTTPException as exc:
-        error = f"HTTP {exc.status_code}: {str(exc.detail)[:300]}"
+        error = f"HTTP {exc.status_code}"
     except Exception as exc:  # noqa: BLE001 - every failure must be audited, none may kill the cycle
-        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        error = type(exc).__name__
     else:
         error = None
+    if provider in growth_safety.SCOPES and not dry_run and (error is not None or not isinstance(result,dict) or not result.get("post_id")):
+        _record_execution(approval_id,"reconciliation_required",{"provider":provider,"status":"reconciliation_required","attempts":attempts,"last_error":error or "missing_identifier","attempted_at":iso(),"dry_run":False},"autopublish.reconciliation","reconciliation_required",{"provider":provider})
+        return "reconciliation_required"
     if error is None:
         _record_execution(
             approval_id, publish_engine.STATUS_EXECUTED,
@@ -2504,7 +2656,7 @@ async def run_auto_publish_cycle() -> dict:
         "ran_at": iso(), "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "executed": 0, "blocked_scope": 0, "failed": 0, "retry_scheduled": 0,
-        "expired": 0, "skipped": 0,
+        "expired": 0, "skipped": 0, "blocked_payload": 0, "reconciliation_required": 0,
     }
     if not summary["enabled"]:
         summary["status"] = "disabled"
@@ -2513,7 +2665,7 @@ async def run_auto_publish_cycle() -> dict:
     readiness = _autopublish_readiness()
     with db() as conn:
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM approval_queue WHERE status='approved' ORDER BY id ASC LIMIT 25")]
+            "SELECT * FROM approval_queue WHERE status='approved' AND action_type='publish_post' ORDER BY id ASC LIMIT 25")]
     for row in rows:
         outcome = await _process_approved_item(row, readiness, summary["dry_run"])
         if outcome in summary:
@@ -2542,12 +2694,17 @@ async def autopublish_status():
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status, COUNT(*) AS n FROM approval_queue WHERE action_type=? GROUP BY status",
             (publish_engine.PUBLISH_ACTION_TYPE,))}
+        connections={r["provider"]:dict(r) for r in conn.execute("SELECT provider,status,account_id,scopes FROM connections")}
+        rows=[dict(r) for r in conn.execute("SELECT id,platform,action_type,status,payload_json FROM approval_queue WHERE action_type IN ('publish_post','distribution_review')")]
+    readiness=_autopublish_readiness()
     return {
+        "provider_diagnostics":growth_safety.diagnostics(connections,rows,readiness),
+        "paid_promotion_enabled":False,
         "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "interval_minutes": _autopublish_interval_minutes(),
         "max_attempts": publish_engine.max_attempts(),
-        "providers": _autopublish_readiness(),
+        "providers": readiness,
         "publish_items_by_status": counts,
         "last_cycle": _LAST_AUTOPUBLISH_CYCLE,
     }
