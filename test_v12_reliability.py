@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -21,6 +22,28 @@ os.environ["LINKEDIN_CLIENT_ID"] = ""
 os.environ["LINKEDIN_CLIENT_SECRET"] = ""
 
 import server  # noqa: E402
+
+
+def _insert_connection(provider: str, scopes: str) -> None:
+    """Fake connected-provider row (dummy encrypted tokens, never used).
+
+    Approving a publish_post for a sealed provider (LinkedIn/YouTube/
+    Instagram/X) now binds an account seal, so approval requires a
+    connected destination row. Mirrors test_v15_autopublish's helper.
+    """
+    with server.db() as conn:
+        conn.execute(
+            """INSERT INTO connections(provider,status,account_id,display_name,instance,
+               access_token_enc,refresh_token_enc,token_type,scopes,expires_at,metadata_json,connected_at,last_error)
+               VALUES(?,'connected','acct-1','Test Account',NULL,?,?, 'Bearer',?,?, '{}',?,NULL)
+               ON CONFLICT(provider) DO UPDATE SET status='connected',scopes=excluded.scopes""",
+            (provider, server.encrypt_secret("fake-access"), server.encrypt_secret("fake-refresh"),
+             scopes, int(time.time()) + 86400, server.iso()))
+
+
+def _remove_connection(provider: str) -> None:
+    with server.db() as conn:
+        conn.execute("DELETE FROM connections WHERE provider=?", (provider,))
 
 
 class V12ReliabilityTests(unittest.TestCase):
@@ -74,7 +97,7 @@ class V12ReliabilityTests(unittest.TestCase):
     def test_expired_approval_cannot_be_decided_but_can_be_renewed(self):
         created = self.client.post("/api/approvals", json={
             "action_type": "publish_post", "platform": "x",
-            "title": "v1.2 expired test", "payload": {},
+            "title": "v1.2 expired test", "payload": {"text": "v1.2 expired test body"},
             "proposed_by": "test", "risk_level": "Low",
         }).json()
         aid = created["id"]
@@ -92,6 +115,10 @@ class V12ReliabilityTests(unittest.TestCase):
         })
         self.assertEqual(renewed.status_code, 200)
         self.assertEqual(renewed.json()["status"], "pending_approval")
+        # Approval seals the item to a connected destination; provide one
+        # for this test only.
+        _insert_connection("x", "users.read tweet.read tweet.write offline.access")
+        self.addCleanup(_remove_connection, "x")
         decided2 = self.client.post(f"/api/approvals/{aid}/action", json={
             "decision": "approve", "actor": "ram", "notes": "ok",
         })

@@ -271,6 +271,10 @@ class V15WorkerTests(_EnvGuard):
         summary = self._cycle()
         self.assertEqual(summary["status"], "disabled")
         self.assertEqual(_queue_item(self.client, aid)["status"], "approved")
+        # Neutralise the still-approved item so it cannot execute inside a
+        # later test's cycle (the queue/DB is shared across this class).
+        with server.db() as conn:
+            conn.execute("UPDATE approval_queue SET expires_at='2000-01-01T00:00:00+00:00' WHERE id=?", (aid,))
 
     def test_status_endpoint(self):
         body = self.client.get("/api/autopublish/status").json()

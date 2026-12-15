@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,6 +27,28 @@ os.environ["LINKEDIN_CLIENT_ID"] = ""
 os.environ["LINKEDIN_CLIENT_SECRET"] = ""
 
 import server  # noqa: E402
+
+
+def _insert_connection(provider: str, scopes: str) -> None:
+    """Fake connected-provider row (dummy encrypted tokens, never used).
+
+    Approving a publish_post for a sealed provider (LinkedIn/YouTube/
+    Instagram/X) now binds an account seal, so approval requires a
+    connected destination row. Mirrors test_v15_autopublish's helper.
+    """
+    with server.db() as conn:
+        conn.execute(
+            """INSERT INTO connections(provider,status,account_id,display_name,instance,
+               access_token_enc,refresh_token_enc,token_type,scopes,expires_at,metadata_json,connected_at,last_error)
+               VALUES(?,'connected','acct-1','Test Account',NULL,?,?, 'Bearer',?,?, '{}',?,NULL)
+               ON CONFLICT(provider) DO UPDATE SET status='connected',scopes=excluded.scopes""",
+            (provider, server.encrypt_secret("fake-access"), server.encrypt_secret("fake-refresh"),
+             scopes, int(time.time()) + 86400, server.iso()))
+
+
+def _remove_connection(provider: str) -> None:
+    with server.db() as conn:
+        conn.execute("DELETE FROM connections WHERE provider=?", (provider,))
 
 
 class GrowthAutopilotSmokeTests(unittest.TestCase):
@@ -347,6 +370,10 @@ class GrowthAutopilotEndpointTests(unittest.TestCase):
         queue = self.client.get("/api/approvals/queue").json()["approvals"]
         self.assertEqual(queue[0]["id"], approval_id)
         self.assertEqual(queue[0]["status"], "pending_approval")
+        # Approval seals the item to a connected destination; provide one
+        # for this test only (other tests assert LinkedIn is not connected).
+        _insert_connection("linkedin", "email,openid,profile,w_member_social")
+        self.addCleanup(_remove_connection, "linkedin")
         acted = self.client.post(f"/api/approvals/{approval_id}/action", json={
             "decision": "approve", "actor": "Ram Narayanan", "notes": "ok",
         })
