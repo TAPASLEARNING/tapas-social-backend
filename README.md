@@ -11,6 +11,7 @@ TAPAS Advisory's local-first Growth Autopilot. It is a private internal workspac
 - Drip Growth recurring programme calendar and due-task review queue
 - Growth Analytics with provenance-backed provider snapshots
 - Platform connection centre: LinkedIn, YouTube, Instagram, X, Spotify, Bluesky, Mastodon and SoundCloud
+- v1.9.0: packaging gate (title/keywords/tags/thumbnail scored to Ram's 90% bar), widened-gate auto-approval of legs from already-approved flagships, LinkedIn short native-video leg, per-asset metrics with CSV export and manual enquiry attribution — see [docs/PACKAGING_GATE_V19.md](docs/PACKAGING_GATE_V19.md)
 
 ## Run on Windows
 

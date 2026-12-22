@@ -23,7 +23,7 @@ class GrowthTests(unittest.TestCase):
             self.assertEqual(plan(dict(self.pub,**changes),self.env,self.now),[])
         self.assertEqual(plan(self.pub,{},self.now),[])
     def test_queue_and_dedupe(self):
-        with self.db: self.assertEqual(len(enqueue(self.db,self.pub,self.env,self.now,'2026-12-16')),4)
+        with self.db: self.assertEqual(len(enqueue(self.db,self.pub,self.env,self.now,'2026-12-16')),5)  # v1.9: + LinkedIn native-video leg
         with self.db: self.assertEqual(enqueue(self.db,self.pub,self.env,self.now,'2026-12-16'),[])
         rows=self.db.execute('SELECT platform,action_type,status FROM approval_queue').fetchall()
         self.assertIn(('linkedin','publish_post','pending_approval'),rows)

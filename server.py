@@ -46,7 +46,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -69,11 +69,11 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
-from services import approved_growth, growth_safety
+from services import approved_growth, asset_metrics, growth_safety, packaging_gate
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 _STARTED_AT = time.time()
 
 # v1.2 scheduler reliability policy:
@@ -216,6 +216,21 @@ def init_db() -> None:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(approval_queue)")]
         if "expires_at" not in cols:
             conn.execute("ALTER TABLE approval_queue ADD COLUMN expires_at TEXT")
+        # v1.9 migration: packaging gate record on each queue item.
+        for col, ddl in (("packaging_score", "REAL"),
+                         ("packaging_hold", "INTEGER"),
+                         ("packaging_json", "TEXT")):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE approval_queue ADD COLUMN {col} {ddl}")
+        # v1.9: per-asset measurement, keyed to register rows.
+        conn.execute("""CREATE TABLE IF NOT EXISTS asset_metrics(
+          register_key TEXT PRIMARY KEY, platform TEXT NOT NULL,
+          external_id TEXT NOT NULL, url TEXT, title TEXT,
+          collected_at TEXT, impressions REAL, views REAL,
+          watch_time_minutes REAL, retention_percent REAL, engagement REAL,
+          likes REAL, comments REAL, shares REAL,
+          business_enquiries INTEGER, enquiry_source TEXT,
+          provenance TEXT, metrics_json TEXT)""")
 
 
 # v1.2: pending approvals expire after this many hours (env-overridable).
@@ -224,6 +239,90 @@ APPROVAL_TTL_HOURS = max(1, int(os.getenv("APPROVAL_TTL_HOURS") or "72"))
 
 def _approval_expires_at() -> str:
     return iso(utc_now() + timedelta(hours=APPROVAL_TTL_HOURS))
+
+
+# --- v1.9 packaging gate ---------------------------------------------------
+def _packaging_for(payload: Any, row_title: str = "", platform: str = "") -> dict:
+    return packaging_gate.score_packaging(payload, row_title, platform)
+
+
+def _record_packaging(conn, approval_id: int, payload: Any,
+                      row_title: str = "", platform: str = "") -> dict:
+    result = _packaging_for(payload, row_title, platform)
+    conn.execute(
+        "UPDATE approval_queue SET packaging_score=?,packaging_hold=?,packaging_json=? WHERE id=?",
+        (result["score"], 1 if result["packaging_hold"] else 0,
+         json.dumps(result), approval_id))
+    return result
+
+
+def _widened_gate_enabled() -> bool:
+    return os.getenv("TAPAS_WIDENED_GATE_AUTO_APPROVE", "true").strip().lower() == "true"
+
+
+def _source_flagship_approved(conn, pub: dict) -> bool:
+    """True when the source publication is an already-approved flagship:
+    either its detection approval was approved/executed, or a publish_post
+    for it executed with a matching post id / URL. Anything else (new
+    claims, offers, unseeded items) still requires Ram's explicit tap."""
+    platform, external_id, url = pub.get("platform"), str(pub.get("external_id") or ""), pub.get("url") or ""
+    row = conn.execute(
+        "SELECT approval_id FROM publications WHERE platform=? AND external_id=?",
+        (platform, external_id)).fetchone()
+    if row and row["approval_id"]:
+        a = conn.execute("SELECT status FROM approval_queue WHERE id=?",
+                         (row["approval_id"],)).fetchone()
+        if a and a["status"] in ("approved", "executed", "executing"):
+            return True
+    for r in conn.execute(
+            "SELECT payload_json FROM approval_queue WHERE action_type='publish_post' AND status='executed'"):
+        try:
+            payload = json.loads(r["payload_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        execution = payload.get("execution") if isinstance(payload, dict) else None
+        if isinstance(execution, dict) and (
+                str(execution.get("post_id") or "") == external_id
+                or (url and execution.get("url") == url)):
+            return True
+    return False
+
+
+def _auto_approve_widened(conn, approval_id: int, source_ref: str) -> bool:
+    """Approve one seeded leg under Ram's widened gate (22 Dec 2026).
+    Seal/ownership verification is identical to a manual approval; if the
+    seal cannot be computed the item stays pending for Ram."""
+    row = conn.execute("SELECT * FROM approval_queue WHERE id=?", (approval_id,)).fetchone()
+    if not row or row["status"] != "pending_approval" or row["action_type"] != "publish_post":
+        return False
+    provider = row["platform"].strip().lower()
+    try:
+        body = json.loads(row["payload_json"])
+        if not isinstance(body, dict):
+            return False
+        body.pop("execution", None); body.pop("retry_check", None); body.pop("approval_seal", None)
+        if provider in growth_safety.SCOPES:
+            text = publish_engine.extract_publish_text(body, provider)
+            connection = conn.execute(
+                "SELECT provider,status,account_id,scopes FROM connections WHERE provider=?",
+                (provider,)).fetchone()
+            body["approval_seal"] = growth_safety.seal(
+                provider, body, text, dict(connection) if connection else {}, os.environ)
+        packaging = _packaging_for(body, row["title"], provider)
+        if packaging["packaging_hold"]:
+            _record_packaging(conn, approval_id, body, row["title"], provider)
+            return False
+        conn.execute("UPDATE approval_queue SET payload_json=?,status='approved',"
+                     "approved_by='system/widened-gate',approved_at=?,decision_notes=? WHERE id=?",
+                     (json.dumps(body), iso(),
+                      f"Widened gate: leg of approved flagship {source_ref}", approval_id))
+        _record_packaging(conn, approval_id, body, row["title"], provider)
+        write_audit_log(conn, timestamp=iso(), event_type="approval.widened_gate_auto",
+                        actor="system/widened-gate", target_entity=f"approval:{approval_id}",
+                        outcome="approved", details={"source": source_ref, "provider": provider})
+        return True
+    except (ValueError, TypeError, KeyError, OSError):
+        return False
 
 
 def cipher() -> Fernet:
@@ -627,7 +726,7 @@ def add_discovery_item(provider: str, item: dict) -> bool:
 
 
 async def scan_bluesky(keyword: str) -> list[dict]:
-    data=await http_json("GET","https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts",params={"q":keyword,"limit":25,"sort":"latest"})
+    data=await http_json("GET","https://api.bsky.app/xrpc/app.bsky.feed.searchPosts",params={"q":keyword,"limit":25,"sort":"latest"})
     out=[]
     for x in data.get("posts",[]):
         author=x.get("author") or {}; record=x.get("record") or {}; uri=x.get("uri","")
@@ -1113,7 +1212,28 @@ async def sync_youtube(token: str) -> dict:
     end=utc_now().date(); start=end-timedelta(days=28)
     report=await http_json("GET","https://youtubeanalytics.googleapis.com/v2/reports",headers=headers,params={"ids":"channel==MINE","startDate":start.isoformat(),"endDate":end.isoformat(),"metrics":"views,estimatedMinutesWatched,subscribersGained,subscribersLost"})
     first=(report.get("rows") or [[None,None,None,None]])[0]
-    return {"channel_id":item.get("id"),"channel_title":(item.get("snippet") or {}).get("title"),"subscriber_count":int(stats.get("subscriberCount",0)),"video_count":int(stats.get("videoCount",0)),"view_count":int(stats.get("viewCount",0)),"last_28_days":{"views":first[0],"estimated_minutes_watched":first[1],"subscribers_gained":first[2],"subscribers_lost":first[3]},"provenance":"YouTube Data API + YouTube Analytics API","period_start":start.isoformat(),"period_end":end.isoformat()}
+    assets=[]
+    try:
+        uploads=((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")
+        if not uploads:
+            ch=await http_json("GET","https://www.googleapis.com/youtube/v3/channels",headers=headers,params={"part":"contentDetails","mine":"true"})
+            uploads=((((ch.get("items") or [{}])[0].get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads"))
+        if uploads:
+            pl=await http_json("GET","https://www.googleapis.com/youtube/v3/playlistItems",headers=headers,params={"part":"contentDetails","playlistId":uploads,"maxResults":25})
+            ids=[(x.get("contentDetails") or {}).get("videoId") for x in pl.get("items") or []]
+            ids=[i for i in ids if i]
+            if ids:
+                vids=await http_json("GET","https://www.googleapis.com/youtube/v3/videos",headers=headers,params={"part":"snippet,statistics","id":",".join(ids)})
+                for v in vids.get("items") or []:
+                    st=v.get("statistics") or {}
+                    assets.append({"external_id":v.get("id"),
+                        "url":f"https://www.youtube.com/watch?v={v.get('id')}",
+                        "title":(v.get("snippet") or {}).get("title"),
+                        "views":st.get("viewCount"),"likes":st.get("likeCount"),
+                        "comments":st.get("commentCount")})
+    except Exception:
+        assets=[]  # per-asset detail is best-effort; totals still sync
+    return {"assets":assets,"channel_id":item.get("id"),"channel_title":(item.get("snippet") or {}).get("title"),"subscriber_count":int(stats.get("subscriberCount",0)),"video_count":int(stats.get("videoCount",0)),"view_count":int(stats.get("viewCount",0)),"last_28_days":{"views":first[0],"estimated_minutes_watched":first[1],"subscribers_gained":first[2],"subscribers_lost":first[3]},"provenance":"YouTube Data API + YouTube Analytics API","period_start":start.isoformat(),"period_end":end.isoformat()}
 
 
 async def sync_instagram(token: str) -> dict:
@@ -1198,7 +1318,7 @@ async def sync_platform(provider: str) -> dict:
     if provider=="bluesky":
         handle=os.getenv("BLUESKY_HANDLE","").strip()
         if not handle: raise HTTPException(400,"Set BLUESKY_HANDLE in .env to retrieve a public author feed. Public keyword discovery works without account authentication.")
-        data=await http_json("GET","https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",params={"actor":handle,"limit":50})
+        data=await http_json("GET","https://api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",params={"actor":handle,"limit":50})
         posts=[]
         for x in data.get("feed",[]):
             p=x.get("post") or {}; rec=p.get("record") or {}; posts.append({"uri":p.get("uri"),"text":rec.get("text"),"likes":p.get("likeCount"),"reposts":p.get("repostCount"),"replies":p.get("replyCount")})
@@ -1216,6 +1336,32 @@ async def sync_platform(provider: str) -> dict:
     return data
 
 
+
+def _record_asset_metrics(conn, provider: str, data: dict) -> int:
+    """v1.9: persist per-asset rows from one sync payload. Only figures
+    the provider returned; enquiries are never set here (manual only)."""
+    rows = asset_metrics.extract_assets(provider, data)
+    now = iso()
+    for r in rows:
+        conn.execute(
+            """INSERT INTO asset_metrics(register_key,platform,external_id,url,title,
+                 collected_at,impressions,views,watch_time_minutes,retention_percent,
+                 engagement,likes,comments,shares,provenance,metrics_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(register_key) DO UPDATE SET
+                 url=excluded.url,title=excluded.title,collected_at=excluded.collected_at,
+                 impressions=excluded.impressions,views=excluded.views,
+                 watch_time_minutes=excluded.watch_time_minutes,
+                 retention_percent=excluded.retention_percent,engagement=excluded.engagement,
+                 likes=excluded.likes,comments=excluded.comments,shares=excluded.shares,
+                 provenance=excluded.provenance,metrics_json=excluded.metrics_json""",
+            (r["register_key"], r["platform"], r["external_id"], r["url"], r["title"],
+             now, r["impressions"], r["views"], r["watch_time_minutes"],
+             r["retention_percent"], r["engagement"], r["likes"], r["comments"],
+             r["shares"], r["provenance"], json.dumps(r)))
+    return len(rows)
+
+
 async def run_analytics_sync() -> dict:
     with db() as conn:
         providers=[r["provider"] for r in conn.execute("SELECT provider FROM connections WHERE status='connected'").fetchall()]
@@ -1228,6 +1374,7 @@ async def run_analytics_sync() -> dict:
             with db() as conn:
                 conn.execute("INSERT INTO analytics_snapshots(provider,collected_at,metrics_json,provenance) VALUES(?,?,?,?)",
                     (provider,iso(),json.dumps(data),data.get("provenance","Provider API")))
+                _record_asset_metrics(conn, provider, data)
                 if provider!="bluesky":
                     conn.execute("UPDATE connections SET last_sync_at=?,last_error=NULL WHERE provider=?",(iso(),provider))
             results.append({"provider":provider,"status":"success"})
@@ -1253,9 +1400,10 @@ async def analytics_sync(provider: str):
     with db() as conn:
         conn.execute("INSERT INTO analytics_snapshots(provider,collected_at,metrics_json,provenance) VALUES(?,?,?,?)",
             (provider,iso(),json.dumps(data),data.get("provenance","Public provider API")))
+        asset_rows = _record_asset_metrics(conn, provider, data)
         if provider in ("linkedin","youtube","instagram","facebook","x","spotify","mastodon","soundcloud"):
             conn.execute("UPDATE connections SET last_sync_at=?,last_error=NULL WHERE provider=?",(iso(),provider))
-    return {"provider":provider,"collected_at":iso(),"data":data}
+    return {"provider":provider,"collected_at":iso(),"asset_rows":asset_rows,"data":data}
 
 
 @app.get("/api/analytics/snapshots")
@@ -1264,6 +1412,56 @@ async def analytics_snapshots(limit: int=50):
         rows=[dict(r) for r in conn.execute("SELECT * FROM analytics_snapshots ORDER BY id DESC LIMIT ?",(min(max(limit,1),200),))]
     for row in rows: row["metrics"]=json.loads(row.pop("metrics_json"))
     return {"snapshots":rows}
+
+
+@app.get("/api/analytics/assets")
+async def analytics_assets(platform: str | None = None, limit: int = 500):
+    with db() as conn:
+        if platform:
+            rows=[dict(r) for r in conn.execute(
+                "SELECT * FROM asset_metrics WHERE platform=? ORDER BY collected_at DESC LIMIT ?",
+                (platform.lower(), min(max(limit,1),2000)))]
+        else:
+            rows=[dict(r) for r in conn.execute(
+                "SELECT * FROM asset_metrics ORDER BY collected_at DESC LIMIT ?",
+                (min(max(limit,1),2000),))]
+    for row in rows:
+        row.pop("metrics_json", None)
+    return {"assets": rows, "count": len(rows)}
+
+
+@app.get("/api/analytics/assets.csv")
+async def analytics_assets_csv():
+    with db() as conn:
+        rows=[dict(r) for r in conn.execute(
+            "SELECT * FROM asset_metrics ORDER BY platform, external_id")]
+    return PlainTextResponse(asset_metrics.to_csv(rows), media_type="text/csv")
+
+
+class EnquiryAttributionRequest(BaseModel):
+    business_enquiries: int = Field(ge=0)
+    enquiry_source: str = Field(min_length=1, max_length=200)
+    actor: str = "ram"
+
+
+@app.post("/api/analytics/assets/{register_key}/enquiries")
+async def analytics_asset_enquiries(register_key: str, payload: EnquiryAttributionRequest):
+    """Manual/CRM-fed enquiry attribution only — never inferred."""
+    with db() as conn:
+        cur=conn.execute(
+            "UPDATE asset_metrics SET business_enquiries=?,enquiry_source=? WHERE register_key=?",
+            (payload.business_enquiries, payload.enquiry_source, register_key))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Asset not found in metrics register.")
+        write_audit_log(conn, timestamp=iso(), event_type="analytics.enquiry_attribution",
+                        actor=payload.actor, target_entity=f"asset:{register_key}",
+                        outcome="recorded",
+                        details={"business_enquiries": payload.business_enquiries,
+                                 "enquiry_source": payload.enquiry_source})
+        row=dict(conn.execute("SELECT * FROM asset_metrics WHERE register_key=?",
+                              (register_key,)).fetchone())
+    row.pop("metrics_json", None)
+    return row
 
 
 @app.on_event("shutdown")
@@ -1748,6 +1946,12 @@ def _queue_growth(pub: dict) -> list[int]:
         if ids:
             write_audit_log(conn,timestamp=iso(),event_type="growth.drafts_created",actor="growth-drafts",
                 target_entity=f"publication:{pub['platform']}:{pub['external_id']}",outcome="pending_approval",details={"approval_ids":ids})
+            # v1.9 widened gate: legs seeded from an already-approved
+            # flagship auto-approve; everything else waits for Ram.
+            if _widened_gate_enabled() and _source_flagship_approved(conn, pub):
+                ref=f"{pub['platform']}:{pub['external_id']}"
+                for aid in ids:
+                    _auto_approve_widened(conn, aid, ref)
         return ids
 
 
@@ -2173,12 +2377,25 @@ async def approvals_queue():
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM approval_queue ORDER BY CASE status WHEN 'pending_approval' THEN 0 ELSE 1 END, id DESC"
         )]
-    for row in rows:
-        try:
-            row["payload"] = json.loads(row.pop("payload_json")) if row.get("payload_json") else None
-        except json.JSONDecodeError:
-            row["payload"] = None
-    return {"approvals": rows, "count": len(rows)}
+        for row in rows:
+            try:
+                row["payload"] = json.loads(row.pop("payload_json")) if row.get("payload_json") else None
+            except json.JSONDecodeError:
+                row["payload"] = None
+            # v1.9: surface packaging score; compute+persist when missing.
+            if row.get("packaging_json"):
+                try:
+                    row["packaging"] = json.loads(row.pop("packaging_json"))
+                except json.JSONDecodeError:
+                    row["packaging"] = None
+            else:
+                row.pop("packaging_json", None)
+                row["packaging"] = _record_packaging(
+                    conn, row["id"], row["payload"], row.get("title") or "",
+                    row.get("platform") or "")
+                row["packaging_score"] = row["packaging"]["score"]
+                row["packaging_hold"] = 1 if row["packaging"]["packaging_hold"] else 0
+    return {"approvals": rows, "count": len(rows), "packaging_bar": packaging_gate.BAR}
 
 
 @app.post("/api/approvals")
@@ -2201,8 +2418,13 @@ async def approvals_create(payload: ApprovalCreateRequest):
             details={"action_type": payload.action_type, "platform": payload.platform, "risk_level": payload.risk_level},
         )
         row = dict(conn.execute("SELECT * FROM approval_queue WHERE id=?", (approval_id,)).fetchone())
+        row["packaging"] = _record_packaging(conn, approval_id, payload.payload,
+                                             payload.title, payload.platform)
+        row["packaging_score"] = row["packaging"]["score"]
+        row["packaging_hold"] = 1 if row["packaging"]["packaging_hold"] else 0
     row["payload"] = payload.payload
     row.pop("payload_json", None)
+    row.pop("packaging_json", None)
     return {**row, "audit_log_id": audit["id"]}
 
 
@@ -2306,10 +2528,20 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
             details={"notes": payload.notes},
         )
         updated = dict(conn.execute("SELECT * FROM approval_queue WHERE id=?", (approval_id,)).fetchone())
+        try:
+            _payload = json.loads(updated.get("payload_json") or "null")
+        except json.JSONDecodeError:
+            _payload = None
+        updated["packaging"] = _record_packaging(conn, approval_id, _payload,
+                                                 updated.get("title") or "",
+                                                 updated.get("platform") or "")
+        updated["packaging_score"] = updated["packaging"]["score"]
+        updated["packaging_hold"] = 1 if updated["packaging"]["packaging_hold"] else 0
     try:
         updated["payload"] = json.loads(updated.pop("payload_json")) if updated.get("payload_json") else None
     except json.JSONDecodeError:
         updated["payload"] = None
+    updated.pop("packaging_json", None)
     return {**updated, "audit_log_id": audit["id"], "audit_checksum": audit["tamper_proof_checksum"]}
 
 
@@ -2383,7 +2615,57 @@ def _autopublish_readiness() -> dict:
     )
 
 
-async def _publish_linkedin(text: str, expected_account: str | None = None) -> dict:
+async def _linkedin_upload_video(client, headers, member, video_path):
+    """LinkedIn Videos API: initialize -> upload parts -> finalize.
+    Returns the video URN. Any refusal raises with the explicit reason;
+    nothing is faked. Requires w_member_social (existing scope)."""
+    from pathlib import Path as _Path
+    path = _Path(video_path)
+    size = path.stat().st_size
+    init = await client.post(
+        "https://api.linkedin.com/rest/videos?action=initializeUpload",
+        headers=headers,
+        json={"initializeUploadRequest": {
+            "owner": f"urn:li:person:{member}", "fileSizeBytes": size,
+            "uploadCaptions": False, "uploadThumbnail": False}})
+    if init.status_code >= 400:
+        raise HTTPException(init.status_code,
+            f"LinkedIn native video blocked: initializeUpload refused "
+            f"(HTTP {init.status_code}); w_member_social may not cover "
+            f"video upload for this app/member.")
+    value = (init.json() or {}).get("value") or {}
+    video_urn = value.get("video")
+    instructions = value.get("uploadInstructions") or []
+    if not video_urn or not instructions:
+        raise HTTPException(502, "LinkedIn native video blocked: no upload instructions returned.")
+    etags = []
+    with path.open("rb") as handle:
+        for ins in instructions:
+            first, last = ins.get("firstByte", 0), ins.get("lastByte", size - 1)
+            handle.seek(first)
+            chunk = handle.read(last - first + 1)
+            up = await client.put(ins["uploadUrl"], content=chunk,
+                                  headers={"Authorization": headers["Authorization"]})
+            if up.status_code >= 400:
+                raise HTTPException(up.status_code,
+                    f"LinkedIn native video upload part refused (HTTP {up.status_code}).")
+            etag = up.headers.get("etag") or up.headers.get("ETag")
+            if etag:
+                etags.append(etag.strip('"'))
+    fin = await client.post(
+        "https://api.linkedin.com/rest/videos?action=finalizeUpload",
+        headers=headers,
+        json={"finalizeUploadRequest": {"video": video_urn,
+                                        "uploadToken": value.get("uploadToken") or "",
+                                        "uploadedPartIds": etags}})
+    if fin.status_code >= 400:
+        raise HTTPException(fin.status_code,
+            f"LinkedIn native video finalize refused (HTTP {fin.status_code}).")
+    return video_urn
+
+
+async def _publish_linkedin(text: str, expected_account: str | None = None,
+                            payload: dict | None = None) -> dict:
     token, _conn = await access_token("linkedin")
     if not expected_account or str(_conn.get("account_id") or "")!=expected_account or "w_member_social" not in publish_engine._scopes_of(_conn):
         raise HTTPException(409,"Approved LinkedIn account or write scope changed.")
@@ -2399,7 +2681,16 @@ async def _publish_linkedin(text: str, expected_account: str | None = None) -> d
             "lifecycleState": "PUBLISHED", "isReshareDisabledByAuthor": False}
     # http_json discards response headers; the post URN arrives in the
     # x-restli-id header, so this call uses httpx directly.
-    async with httpx.AsyncClient(timeout=35, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=180, follow_redirects=False) as client:
+        media = (payload or {}).get("media") or {}
+        if isinstance(media, dict) and media.get("video_path"):
+            # v1.9 native short-video leg: sealed file must be the file sent.
+            if not growth_safety.verify("linkedin", payload, text, _conn, os.environ):
+                raise HTTPException(409, "Approved LinkedIn video changed since approval.")
+            video_urn = await _linkedin_upload_video(
+                client, headers, member, media["video_path"])
+            body["content"] = {"media": {"id": video_urn,
+                                         "title": (media.get("title") or text.splitlines()[0])[:200]}}
         resp = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
     if resp.status_code >= 400:
         raise HTTPException(resp.status_code,
@@ -2487,7 +2778,7 @@ async def _publish_via_provider(provider: str, text: str, payload: dict | None =
                     raise HTTPException(409,"Approved media changed.")
             return await publish_owned(client, provider, token, str(connection.get("account_id") or ""), text, payload or {})
     if provider == "linkedin":
-        return await _publish_linkedin(text,expected)
+        return await _publish_linkedin(text,expected,payload)
     if provider == "x":
         if os.getenv("TAPAS_X_ZERO_COST_CONFIRMED", "").lower() != "true":
             raise HTTPException(403, "X write disabled: zero marginal cost not confirmed.")

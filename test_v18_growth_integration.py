@@ -38,9 +38,9 @@ class GrowthIntegrationTests(unittest.TestCase):
         return asyncio.run(server.run_auto_publish_cycle())
     def test_pending_then_approved_once(self):
         ids=server._queue_growth(self.pub)
-        self.assertEqual(len(ids),4)
+        self.assertEqual(len(ids),5)  # v1.9: + LinkedIn native-video leg
         self.assertEqual(server._queue_growth(self.pub),[])
-        row=next(x for x in self.queue() if x["platform"]=="linkedin")
+        row=next(x for x in self.queue() if x["platform"]=="linkedin" and x["action_type"]=="publish_post")  # v1.9 native-video review leg also exists
         calls=[]
         async def mock(provider,text,payload=None):
             calls.append((provider,text))
@@ -83,7 +83,7 @@ class GrowthIntegrationTests(unittest.TestCase):
         self.assertEqual(row["status"],"blocked_scope")
     def test_changed_account_blocks(self):
         server._queue_growth(self.pub)
-        row=next(x for x in self.queue() if x["platform"]=="linkedin")
+        row=next(x for x in self.queue() if x["platform"]=="linkedin" and x["action_type"]=="publish_post")  # v1.9 native-video review leg also exists
         ok=self.client.post(f"/api/approvals/{row['id']}/action",json={"decision":"approve","actor":"owner"})
         self.assertEqual(ok.status_code,200,ok.text)
         with server.db() as c: c.execute("UPDATE connections SET account_id='different' WHERE provider='linkedin'")

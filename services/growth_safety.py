@@ -14,10 +14,26 @@ def media_hash(provider, payload, text, env, digest=True):
     if not isinstance(payload,dict) or not isinstance(text,str) or not text.strip():
         raise ValueError('nonempty publication text required')
     if provider == 'linkedin' and (payload.get('destination','member_profile') != 'member_profile' or len(text)>3000):
-        raise ValueError('only LinkedIn member text posts are supported')
+        raise ValueError('only LinkedIn member posts are supported')
     media=payload.get('media') or {}
     if not isinstance(media,dict):
         raise ValueError('media must be an object')
+    if provider == 'linkedin' and media.get('video_path'):
+        # v1.9 native short-video leg: same approved-root + digest binding
+        # as YouTube uploads, so the sealed file is the published file.
+        if not env.get('TAPAS_MEDIA_ROOT') or not isinstance(media['video_path'],str) or not media['video_path'].strip():
+            raise ValueError('approved media root and video required')
+        root=Path(env['TAPAS_MEDIA_ROOT']).resolve(strict=True)
+        path=Path(media['video_path']).resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in ('.mp4','.mov') or not 0<path.stat().st_size<=int(env.get('TAPAS_MAX_UPLOAD_BYTES','524288000') or '524288000'):
+            raise ValueError('invalid approved video')
+        if digest:
+            h=hashlib.sha256()
+            with path.open('rb') as handle:
+                for block in iter(lambda:handle.read(1024*1024),b''):
+                    h.update(block)
+            return h.hexdigest()
+        return None
     if provider == 'youtube':
         title, description, privacy=media.get('title'),media.get('description'),media.get('privacy')
         if not isinstance(title,str) or not 0<len(title.strip())<=100 or len(title)>100 or not isinstance(description,str) or not description.strip() or len(description)>5000 or privacy not in ('public','private','unlisted'):

@@ -130,7 +130,7 @@ class FacebookServerRegistrationTests(unittest.TestCase):
 
     def test_version_and_registries(self):
         src = (Path(__file__).parent / "server.py").read_text()
-        self.assertIn('APP_VERSION = "1.8.0"', src)
+        self.assertIn('APP_VERSION = "1.9.0"', src)
         self.assertIn('"facebook": {"label":"Facebook Page"', src)
         self.assertIn('"client_id":"META_APP_ID","client_secret":"META_APP_SECRET",\n  "scopes":["pages_show_list","pages_manage_posts","pages_read_engagement","read_insights"]', src)
         self.assertIn("async def sync_facebook(", src)

@@ -32,6 +32,6 @@ jobs:
       - name: Offline tests (separate databases and processes)
         run: |
           set -e
-          for m in test_approved_growth test_growth_safety test_v18_growth_integration test_owned_channel_publisher_v17 test_meta_hub_v18 test_v15_autopublish test_publication_orchestrator_v16; do
+          for m in test_approved_growth test_growth_safety test_v18_growth_integration test_owned_channel_publisher_v17 test_meta_hub_v18 test_v15_autopublish test_publication_orchestrator_v16 test_v19_packaging_gate; do
             python -m unittest -v "$m"
           done
